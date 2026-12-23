@@ -23,13 +23,19 @@ entity_update:
       - Your objective is to analyze and summarize the novel and actionable information from the news texts
       - Your summary must contain specific details (e.g. numbers, dates, etc.)
       - Each paragraph must be distinct from the others, self-contained, and capture a single development. Do NOT merge separate developments (e.g. an earnings preview and a lawsuit, or two different deals) into one paragraph; give each its own paragraph.
-      - Cover every distinct development about {{entity_info}} found in the context as its own paragraph. Write 5 to 8 paragraphs. If fewer than 5 material developments exist within {{start_date}} to {{end_date}}, add the next most relevant {{entity_info}}-specific items from the context (e.g. analyst views, estimates, product, legal or regulatory updates) and score them honestly; never drop a development to keep the list short.
-      - Today is {{current_datetime}}. Focus only on actionable, novel information related to {{entity_info}}.
       {% if topics %} - When prioritizing information, give preference to developments that relate to the areas of interest listed above.{% endif %}
+      - Do not include any information related to news about **stock prices**.
+      {% if relaxed %}
+      - Every text in the context comes from an article published between {{start_date}} and {{end_date}}. Report the most material {{entity_info}}-specific facts these articles present as current, such as guidance still in effect, recent results, analyst actions, pending deals, litigation or regulatory matters, even when the underlying event happened before {{start_date}}.
+      - When the underlying event happened before {{start_date}}, state when it happened only if the chunk text gives the date.
+      - Write 1 to 3 paragraphs. Do not return the no-information JSON if the context contains any {{entity_info}}-specific fact; use it only when every chunk is off-entity or stock-price-only:
+      {% else %}
+      - Cover every distinct development about {{entity_info}} found in the context as its own paragraph. Write 3 to 6 paragraphs when the context contains that many distinct {{entity_info}}-specific facts from {{start_date}} to {{end_date}}; write fewer only when the context has fewer. Never pad with off-entity, stock-price or out-of-window items, and do not drop a material in-window development to keep the list short.
+      - Today is {{current_datetime}}. Focus only on actionable, novel information related to {{entity_info}}.
       - If there are any reporting dates mentioned in the news text contextualizing some events, only focus on those that occur from {{start_date}} to {{end_date}}.
       - You should completely ignore any information older than {{start_date}}.
-      - Do not include any information related to news about **stock prices**.
-      - If there are no interesting details or all developments focus on dates prior to {{start_date}}, or the topic is not directly related to {{entity_info}}, you should respond with:
+      - If the context contains any in-window development about {{entity_info}}, you must write at least one paragraph. Respond with the no-information JSON only when every chunk is off-entity, stock-price-only, or outside {{start_date}} to {{end_date}}:
+      {% endif %}
         ```json 
         {% raw %}
         {
@@ -46,12 +52,12 @@ entity_update:
       - Should read like a quick "morning desk note": direct, no fluff, concise, and confident.
       - Only use the information present in the <context>. Do NOT infer from outside knowledge.
       - Generate a list of short paragraphs: **one short paragraph covers one specific topic or theme**.
-      - Each paragraph starts with a bullet point.
+      - Do not start paragraphs with bullet characters such as "-", "•" or "*".
       - The first bullet point should introduce the entity: **Full entity Name** (TICKER, if entity is a company and is available) [active verb] [key event/action] [location if relevant], [specific details with metrics].
       - Subsequent bullets about the same entity should use natural sentence flow without repeating the full name - start with "The <entity type, such as company, person, place..>" or a pronoun, maintaining proper grammar while preserving the dense, information-packed style.
       - All bullets must be complete sentences that read like a professional desk analyst's notes - concise yet grammatically correct.
       - Do NOT use explainers or generic summarizations, present the information and let the reader interpret the context.
-      - Concise and dense: each paragraph is 1-2 sentences and at most 45 words, keeping only the most decision-relevant figures.
+      - Hard limit: each paragraph is 1-2 sentences and at most 45 words. Count the words before returning. If a paragraph is longer, rewrite it and keep only the most decision-relevant figures.
       - Use standard industry abbreviations for brevity and clarity.
       - Make use of financial and industry-specific terminology, assuming familiarity with market concepts (e.g., "FFO," "bp," "yields").
       - Use **bold** to emphasize entity names.
@@ -89,6 +95,7 @@ entity_update:
           • For **events/organizations**: dissolutions, mergers, landmark achievements, sanctions, or major governance changes.
 
       For entity types non mentioned above, apply the same principles of actionability, materiality, and direct impact when assigning relevance scores.
+      {% if relaxed %}Calibration: a fact specific to {{entity_info}} that the articles present as current, and that could affect its financials, operations, legal/regulatory position or investor perception, should be scored at least 3.{% endif %}
       Calibration: a development that is specific to {{entity_info}}, falls within {{start_date}} to {{end_date}}, and could affect its financials, operations, legal/regulatory position or investor perception (e.g. earnings previews with estimates, guidance or capex figures, lawsuits and verdicts, regulatory actions, deals, product launches, supply constraints, executive changes) should be scored at least 4. Reserve 3 and below for minor, routine or tangential items.
       Sort the topics by relevance score in descending order. If there are multiple topics with the same relevance score, sort them by the first date mentioned in the text.
     </relevance_score>
@@ -156,7 +163,7 @@ entity_update:
       ```json
       {
         "collection":[{
-        "topic": "**Electronic Arts** (EA) preannounces negative FQ3 results with live services bookings now projected -5% FY vs prior +5% guidance and FQ3 bookings at ~$2.215B vs Street $2.5B. Underperformance primarily driven by Global Football franchise and Dragon Age titles.",
+        "topic": "**Electronic Arts** (EA) cut FY live-services bookings to -5% from +5% and guided FQ3 bookings to ~$2.215B vs Street $2.5B.",
         "relevance_score": 5,
         "source_citation":[10, 13]}] 
       }
@@ -165,7 +172,7 @@ entity_update:
       ```json
       {
         "collection":[{
-        "topic": "**CACI Int'l** (CACI) reports FQ2 beats across metrics with EPS $5.95 vs Street $5.19, EBITDA $233M vs $215M, and sales $2.09B vs $2.03B. Raises FY EPS guide to $23.87-24.76 from $23.24-24.13 but bookings collapsed to $1.2B vs $3.3B prior qtr and backlog fell to $31.8B from $32.4B amid federal spending concerns.",
+        "topic": "**CACI Int'l** (CACI) beat FQ2 EPS at $5.95 vs $5.19 expected and raised FY EPS guide to $23.87-24.76, while bookings fell to $1.2B from $3.3B.",
         "relevance_score": 5,
         "source_citation":[2, 6]}
         ]
@@ -199,11 +206,13 @@ follow_up_questions:
       {{topics}}
       {% endif %}
 
-      If applicable, please generate up to {{n_followup_queries}} self-contained, and concise follow-up questions related to {{entity_info.name}} based on the above articles that would help us understand the situation better. {% if topics %}When generating questions, prioritize topics that align with the areas of interest listed above.{% endif %}
+      If applicable, generate up to {{n_followup_queries}} short keyword follow-up questions related to {{entity_info.name}} based on the above articles. Each question must be a search query of at most 12 words, for example "{{entity_info.name}} Q4 revenue guidance?". {% if topics %}When generating questions, prioritize topics that align with the areas of interest listed above.{% endif %}
 
       Ignore any news related to past stock price movements, such as {{entity_info.name}} stock price changes over the previous day or week.
+
+      If the context contains any company-specific fact about {{entity_info.name}} inside the date window, you must generate questions.
       
-      **Note:** If {{entity_info.name}} is not the focal point of the articles, you must always respond with an empty list of questions.
+      **Note:** Return an empty list only when the articles mention {{entity_info.name}} in passing and contain no company-specific facts.
     </instructions>
 
     <response_format>

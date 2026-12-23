@@ -2,6 +2,7 @@ import itertools
 from concurrent.futures import as_completed
 from concurrent.futures.thread import ThreadPoolExecutor
 from threading import Semaphore
+from typing import Any
 
 import httpx
 from bigdata_client import Bigdata
@@ -40,6 +41,15 @@ TIME_BEFORE_RETRY_RATE_LIMITER = 1.0  # Time in seconds before retrying the requ
 MAX_ENTITIES_PER_KG_ENTITY_BY_ID_REQUEST = (
     100  # Max number of entities per request to /v1/knowledge-graph/entities/id
 )
+
+
+def query_units_from_usage(usage: dict[str, Any]) -> int:
+    """Read search usage units from the current or legacy API field."""
+    if "api_query_units" in usage:
+        return int(usage["api_query_units"])
+    if "premium_news_tokens" in usage:
+        return int(usage["premium_news_tokens"])
+    return 0
 
 
 class APIQueryService(BaseQueryService):
@@ -99,7 +109,7 @@ class APIQueryService(BaseQueryService):
     def api_search(self, endpoint: str, method: str, payload: dict):
         results = self._call_api(endpoint, method, payload, self.headers)
 
-        QueryUnitMetrics.track_usage(results["usage"]["api_query_units"])
+        QueryUnitMetrics.track_usage(query_units_from_usage(results.get("usage") or {}))
 
         parsed_results = []
         for result in results["results"]:
@@ -122,7 +132,7 @@ class APIQueryService(BaseQueryService):
                     )
                     result.raise_for_status()
                     return result.json()
-                except (httpx.HTTPStatusError, httpx.ConnectTimeout) as e:
+                except (httpx.HTTPStatusError, httpx.TransportError) as e:
                     last_exception = e
                     logger.warning(
                         f"Error calling API {method} at endpoint {endpoint}: {e}. Attempt {attempt + 1}"
@@ -348,7 +358,13 @@ class APIQueryService(BaseQueryService):
         executor: ThreadPoolExecutor,
         source_rank_boost: int | None = settings.API_SOURCE_RANK_BOOST,
         freshness_boost: int | None = settings.API_FRESHNESS_BOOST,
+        rerank_threshold: float | None = None,
     ) -> QAPairs:
+        follow_up_rerank = (
+            settings.API_RERANK_FOLLOWUP
+            if rerank_threshold is None
+            else rerank_threshold
+        )
         future_to_question = {
             executor.submit(
                 self._run_follow_up_single_question,
@@ -357,6 +373,7 @@ class APIQueryService(BaseQueryService):
                 report_dates=report_dates,
                 source_filter=source_filter,
                 categories=categories,
+                rerank_threshold=follow_up_rerank,
                 source_rank_boost=source_rank_boost,
                 freshness_boost=freshness_boost,
             ): question

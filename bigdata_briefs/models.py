@@ -211,7 +211,10 @@ class FollowUpAnalysis(BaseModel):
     """Generates a list of follow-up questions for further analysis focusing on the most recent news (optional)."""
 
     questions: list[str] | None = Field(
-        description="A list of short, actionable, fully contextualized follow-up questions. (no longer than 12 words).",
+        description=(
+            "A list of short keyword follow-up questions that work as search queries. "
+            "Each question must be no longer than 12 words."
+        ),
     )
 
 
@@ -264,6 +267,9 @@ class RetrievedSources(ReportedSources):
     def get(self, key):
         """Get a value from the underlying dictionary."""
         return self.root.get(key)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.root
 
     def set(self, key, value):
         """Set a value in the underlying dictionary."""
@@ -408,7 +414,7 @@ class SingleEntityReport(BaseModel):
         references = REFERENCE_REGEX.findall(text)
         cleaned_text = REFERENCE_REGEX.sub("", text)
 
-        REFERENCE_ID_REGEX = re.compile(r"\[CQS:([A-Z0-9\-]+)\]")
+        REFERENCE_ID_REGEX = re.compile(r"\[CQS:([A-Za-z0-9\-]+)\]")
         # Extract IDs into single list
         extracted_ids = []
         for ref in references:
@@ -434,7 +440,10 @@ class TopicMetadata(BaseModel):
     """Represents a topic with its relevance score and source attributions."""
 
     topic: str = Field(
-        description="A topic summarized in concise market intelligence update"
+        description=(
+            "A topic summarized in a concise market intelligence update. "
+            "One or two sentences, at most 45 words."
+        )
     )
     relevance_score: int = Field(
         description="A relevance score, on a scale of 1 (low) to 5 (high) based on: actionability, materiality, and market impact, one score for each topic"

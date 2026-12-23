@@ -15,6 +15,15 @@ from bigdata_briefs.attribution.sources import (
     process_topic_collection,
     replace_references_in_topic_collection,
 )
+from bigdata_briefs.brief_filters import (
+    exploratory_results_as_qa_pairs,
+    fallback_follow_up_questions,
+    limit_bullet_words,
+    normalize_follow_up_questions,
+    qa_pairs_have_answers,
+    report_has_actionable_bullets,
+    strip_bullet_marker,
+)
 from bigdata_briefs.exceptions import (
     EmtpyWatchlistError,
     FailedBriefGenerationError,
@@ -118,7 +127,7 @@ class BriefPipelineService:
             **prompt_keys.llm_kwargs,
         )
 
-        return follow_up_questions.questions
+        return normalize_follow_up_questions(follow_up_questions.questions)
 
     @log_performance
     def generate_new_report(
@@ -127,6 +136,7 @@ class BriefPipelineService:
         qa_pairs: QAPairs,
         report_dates: ReportDates,
         topics: list[str] | None = None,
+        relaxed: bool = False,
     ):
         report_sources, reverse_map = create_sources_for_report(qa_pairs)
 
@@ -139,6 +149,7 @@ class BriefPipelineService:
             response_format=f"{TopicCollection.model_json_schema()}",
             report_sources=report_sources,
             topics=topics,
+            relaxed=relaxed,
         )
         messages = [
             {"role": "user", "content": user_prompt},
@@ -245,12 +256,11 @@ class BriefPipelineService:
             metric_name="Generate follow up questions",
         )
         if not follow_up_questions:
-            logger.debug(f"No follow-up questions generated for {entity}")
-            return self.create_no_info_report(
-                entity,
-                message=f"No new information to report on {entity.name}. Sadge.",
-                generation_step=NoInfoReportGenerationStep.FOLLOW_UP_QUESTIONS,
+            logger.debug(
+                f"No follow-up questions generated for {entity}; "
+                "falling back to default topic questions"
             )
+            follow_up_questions = fallback_follow_up_questions(entity.name)
 
         if len(follow_up_questions) != settings.LLM_FOLLOW_UP_QUESTIONS:
             logger.debug(f"Number of followup questions: {len(follow_up_questions)}")
@@ -268,13 +278,30 @@ class BriefPipelineService:
                 source_rank_boost=source_rank_boost,
                 freshness_boost=freshness_boost,
             )
-        if not any(pair.answer for pair in qa_pairs.pairs):
-            logger.debug(f"No qa-pairs generated for {entity}")
-            return self.create_no_info_report(
-                entity,
-                message=f"No new information to report on {entity.name}.",
-                generation_step=NoInfoReportGenerationStep.QA_PAIRS,
+        if not qa_pairs_have_answers(qa_pairs):
+            logger.debug(
+                f"Follow-up search returned no chunks for {entity}; "
+                "retrying with a lower rerank threshold"
             )
+            with self.weighted_semaphore(len(follow_up_questions)):
+                qa_pairs = self.query_service.run_query_with_follow_up_questions(
+                    entity=entity,
+                    follow_up_questions=follow_up_questions,
+                    report_dates=report_dates,
+                    executor=executor,
+                    enable_metric=True,
+                    metric_name="Retry follow up questions",
+                    source_filter=source_filter,
+                    categories=categories,
+                    source_rank_boost=source_rank_boost,
+                    freshness_boost=freshness_boost,
+                    rerank_threshold=settings.API_RERANK_EXPLORATORY,
+                )
+        if not qa_pairs_have_answers(qa_pairs):
+            logger.debug(
+                f"No qa-pairs generated for {entity}; using exploratory search results"
+            )
+            qa_pairs = exploratory_results_as_qa_pairs(exploratory_search_results)
 
         entity_report, source_mapping = self.generate_new_report(
             entity,
@@ -284,6 +311,22 @@ class BriefPipelineService:
             enable_metric=True,
             metric_name="Generating report",
         )
+        if not report_has_actionable_bullets(
+            entity_report, min_score=settings.INTRO_SECTION_MIN_RELEVANCE_SCORE
+        ):
+            logger.debug(
+                f"Writer returned no actionable bullets for {entity}; "
+                "retrying once with the latest company context"
+            )
+            entity_report, source_mapping = self.generate_new_report(
+                entity,
+                qa_pairs,
+                report_dates,
+                topics=topics,
+                relaxed=True,
+                enable_metric=True,
+                metric_name="Retry generating report",
+            )
         BulletPointMetrics.track_usage(
             BulletPointsUsage(
                 bullet_points_before_novelty=len(entity_report.report_bulletpoints)
@@ -331,7 +374,7 @@ class BriefPipelineService:
             for bulletpoint, score in zip(
                 entity_report.report_bulletpoints, entity_report.relevance_score
             )
-            if score > settings.INTRO_SECTION_MIN_RELEVANCE_SCORE
+            if score >= settings.INTRO_SECTION_MIN_RELEVANCE_SCORE
         ]
 
         # Sort by relevance score (highest first)
@@ -339,7 +382,10 @@ class BriefPipelineService:
 
         # Extract bulletpoints and scores from sorted pairs
         if sorted_pairs:
-            entity_report.report_bulletpoints = [pair[0] for pair in sorted_pairs]
+            entity_report.report_bulletpoints = [
+                limit_bullet_words(strip_bullet_marker(pair[0]))
+                for pair in sorted_pairs
+            ]
             entity_report.relevance_score = [pair[1] for pair in sorted_pairs]
         else:
             entity_report.report_bulletpoints = []
@@ -357,9 +403,14 @@ class BriefPipelineService:
 
         entity_report.clean_final_report = "".join(clean_final_reports)
 
-        for doc_id in source_mapping.keys():
-            if doc_id in entity_report.clean_final_report:
-                source_mapping.get(doc_id).mark_as_used()
+        cited_source_ids = {
+            source_id
+            for _, references in entity_report.extract_bulletpoints_and_references()
+            for source_id in references
+        }
+        for source_id in cited_source_ids:
+            if source := source_mapping.get(source_id):
+                source.mark_as_used()
 
         return entity_report, source_mapping
 
