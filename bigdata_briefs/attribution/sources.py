@@ -114,7 +114,11 @@ def process_topic_collection(
 ):
     """
     Processes a TopicCollection object to generate the topics and relevance_score lists
-    for the AnalysisResponse model. Only includes references for the document with the highest source rank.
+    for the AnalysisResponse model.
+
+    Every valid cited chunk is kept, because a bullet often combines facts from several
+    documents. References are ordered by document source rank (lower is better) and
+    then by citation order.
 
     Args:
         topic_collection (TopicCollection): The parsed response.
@@ -129,45 +133,41 @@ def process_topic_collection(
     relevance_scores = []
 
     for topic_metadata in topic_collection.collection:
-        # Fetch metadata for all document IDs in the source_citation
-        doc_metadata = [
-            (source_id, report_sources.get(source_id))
-            for source_id in topic_metadata.source_citation
-        ]
-
-        # Group metadata by document ID
-        doc_grouped_metadata = {}
-        for source_id, metadata in doc_metadata:
-            if metadata:
-                doc_id = metadata.document_id
-                if doc_id not in doc_grouped_metadata:
-                    doc_grouped_metadata[doc_id] = []
-                doc_grouped_metadata[doc_id].append((source_id, metadata))
-
-        # Sort documents by source rank (ascending, lower rank is better)
-        doc_sorted_by_rank = sorted(
-            doc_grouped_metadata.items(),
-            key=lambda x: x[1][0][1].source_rank if x[1] else float("inf"),
+        source_ids = ordered_cited_source_ids(
+            topic_metadata.source_citation, report_sources
         )
-
-        # Select the document with the highest rank
-        if doc_sorted_by_rank:
-            highest_rank_doc_id, highest_rank_metadata = doc_sorted_by_rank[0]
-
-            # Collect all chunks for the highest-ranked document
-            source_ids = [f"CQS:{source_id}" for source_id, _ in highest_rank_metadata]
-            if source_ids:  # Check if there are valid references
-                refs = f"`:ref[LIST:[{']['.join(source_ids)}]]`"
-            else:
-                refs = ""
-        else:
-            refs = ""
+        refs = (
+            f"`:ref[LIST:[{']['.join(f'CQS:{source_id}' for source_id in source_ids)}]]`"
+            if source_ids
+            else ""
+        )
 
         # Add references at the end of the bp
         topics.append(f"{topic_metadata.topic}{refs}")
         relevance_scores.append(topic_metadata.relevance_score)
 
     return AnalysisResponse(topics=topics, relevance_score=relevance_scores)
+
+
+def ordered_cited_source_ids(
+    source_citation: list[int | str], report_sources: RetrievedSources
+) -> list[str]:
+    """Return unique, known cited source IDs ordered by source rank, then citation order."""
+    known: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for position, source_id in enumerate(source_citation):
+        key = str(source_id)
+        if key in seen or report_sources.get(key) is None:
+            continue
+        seen.add(key)
+        known.append((position, key))
+
+    def rank(item: tuple[int, str]) -> tuple[float, int]:
+        position, key = item
+        source_rank = report_sources.get(key).source_rank
+        return (float("inf") if source_rank is None else source_rank, position)
+
+    return [key for _, key in sorted(known, key=rank)]
 
 
 def consolidate_report_sources(

@@ -53,6 +53,7 @@ def get_report_user_prompt(
     response_format: str,
     report_sources: RetrievedSources | None,
     topics: list[str] | None = None,
+    relaxed: bool = False,
 ):
     if report_sources:
         rendered_qapairs = qa_pairs.render_md_with_references(report_sources)
@@ -76,6 +77,7 @@ def get_report_user_prompt(
             "%A, %B %d, %Y %H:%M %Z"
         ),  # TODO difference with end_day?
         response_format=response_format,
+        relaxed=relaxed,
     )
 
 

@@ -109,4 +109,5 @@ class BaseQueryService(ABC):
         executor: ThreadPoolExecutor,
         source_rank_boost: int | None,
         freshness_boost: int | None,
+        rerank_threshold: float | None = None,
     ) -> QAPairs: ...

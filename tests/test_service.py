@@ -1,3 +1,4 @@
+from concurrent.futures.thread import ThreadPoolExecutor
 from datetime import datetime
 from unittest.mock import MagicMock
 from uuid import UUID
@@ -148,7 +149,7 @@ def test_generate_follow_up_questions(
     questions = service.generate_follow_up_questions(
         mock_entity, mock_topics, mock_report_dates, mock_results
     )
-    assert questions == ["Q1", "Q2"]
+    assert questions == ["Q1?", "Q2?"]
     llm_client.call_with_response_format.assert_called()
 
 
@@ -217,3 +218,115 @@ def test_correctly_checks_for_entity_placeholder_in_topics(mock_service):
 
     assert "Invalid topic" in str(exc_info.value)
     assert "'{entity}'" in str(exc_info.value)
+
+
+def test_pipeline_falls_back_when_follow_up_questions_are_empty(
+    mock_service, mock_topics, mock_entity, mock_results
+) -> None:
+    service, llm_client, query_service, _, _ = mock_service
+    report_dates = ReportDates(
+        start=datetime(2023, 1, 1), end=datetime(2023, 1, 31), novelty=False
+    )
+    query_service.check_if_entity_has_results.return_value = mock_results
+    query_service.run_exploratory_search.return_value = mock_results
+    query_service.run_query_with_follow_up_questions.return_value = QAPairs(
+        pairs=[QuestionAnswer(question="Test Entity earnings?", answer=mock_results)]
+    )
+    llm_client.call_with_response_format.side_effect = [
+        FollowUpAnalysis(questions=[]),
+        TopicCollection(
+            collection=[
+                TopicMetadata(
+                    topic="Test Entity raised full-year guidance after stronger cloud demand.",
+                    relevance_score=3,
+                    source_citation=[1],
+                )
+            ]
+        ),
+    ]
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        report, _ = service.execute_entity_report_pipeline(
+            entity=mock_entity,
+            topics=mock_topics,
+            source_filter=None,
+            categories=None,
+            report_dates=report_dates,
+            source_rank_boost=None,
+            freshness_boost=None,
+            executor=executor,
+        )
+
+    assert report.is_no_info_report() is False
+    assert report.report_bulletpoints
+    query_service.run_query_with_follow_up_questions.assert_called()
+    fallback_questions = (
+        query_service.run_query_with_follow_up_questions.call_args.kwargs[
+            "follow_up_questions"
+        ]
+    )
+    assert fallback_questions
+    assert all("Test Entity" in question for question in fallback_questions)
+
+
+def test_pipeline_retries_in_relaxed_mode_when_no_bullet_meets_min_score(
+    mock_service, mock_topics, mock_entity, mock_results
+) -> None:
+    service, llm_client, query_service, _, _ = mock_service
+    report_dates = ReportDates(
+        start=datetime(2023, 1, 1), end=datetime(2023, 1, 31), novelty=False
+    )
+    query_service.check_if_entity_has_results.return_value = mock_results
+    query_service.run_exploratory_search.return_value = mock_results
+    query_service.run_query_with_follow_up_questions.return_value = QAPairs(
+        pairs=[QuestionAnswer(question="Test Entity guidance?", answer=mock_results)]
+    )
+    llm_client.call_with_response_format.side_effect = [
+        FollowUpAnalysis(questions=["Test Entity guidance?"]),
+        TopicCollection(
+            collection=[
+                TopicMetadata(
+                    topic="Test Entity alumnus joined an advisory board.",
+                    relevance_score=2,
+                    source_citation=[1],
+                )
+            ]
+        ),
+        TopicCollection(
+            collection=[
+                TopicMetadata(
+                    topic="- Test Entity guided FY revenue to $1.2B-$1.3B.",
+                    relevance_score=4,
+                    source_citation=[1, 2],
+                )
+            ]
+        ),
+    ]
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        report, sources = service.execute_entity_report_pipeline(
+            entity=mock_entity,
+            topics=mock_topics,
+            source_filter=None,
+            categories=None,
+            report_dates=report_dates,
+            source_rank_boost=None,
+            freshness_boost=None,
+            executor=executor,
+        )
+
+    retry_prompt = llm_client.call_with_response_format.call_args_list[2].kwargs[
+        "messages"
+    ][0]["content"]
+    first_prompt = llm_client.call_with_response_format.call_args_list[1].kwargs[
+        "messages"
+    ][0]["content"]
+    assert "present as current" in retry_prompt
+    assert "present as current" not in first_prompt
+    assert report.is_no_info_report() is False
+    assert report.report_bulletpoints == [
+        "Test Entity guided FY revenue to $1.2B-$1.3B."
+        "`:ref[LIST:[CQS:doc1-1][CQS:doc2-1]]`"
+    ]
+    assert sources.get("doc1-1").is_referenced()
+    assert sources.get("doc2-1").is_referenced()
